@@ -19,6 +19,8 @@ use windows_sys::Win32::{
 };
 pub enum Command {
     Bind(Settings),
+    Watch(Arc<AtomicBool>, Sender<bool>),
+    Unwatch,
     Record,
     Stop,
     Quit,
@@ -70,10 +72,21 @@ impl Engine {
         self.cancel = Arc::default();
         let stop = self.cancel.clone();
         let out = self.output.clone();
+        let tx = self.tx.clone();
         self.job = Some(thread::spawn(move || {
+            let (ack, ready) = channel();
+            if tx.send(Command::Watch(stop.clone(), ack)).is_err()
+                || ready.recv_timeout(Duration::from_secs(1)) != Ok(true)
+            {
+                let _ = tx.send(Command::Unwatch);
+                let _ = out.send(Notice::Status("Stop monitoring unavailable".into()));
+                let _ = out.send(Notice::Finished);
+                return;
+            }
             if let Err(e) = play(&doc, opt, &stop, clicker) {
                 let _ = out.send(Notice::Status(e));
             }
+            let _ = tx.send(Command::Unwatch);
             let _ = out.send(Notice::Finished);
         }));
     }
@@ -128,6 +141,11 @@ fn pump(cmd: Receiver<Command>, out: Sender<Notice>) {
             let _ = out.send(Notice::Status("Input window unavailable".into()));
             return;
         }
+        let mut buttons = [false; 5];
+        let mut keys = std::collections::HashMap::new();
+        let mut watching: Option<Arc<AtomicBool>> = None;
+        let mut physical = PhysicalModifiers::default();
+        let mut previous = Pos::default();
         let mut active: Option<(Instant, Doc)> = None;
         let mut cfg = Settings::default();
         let mut msg = MSG::default();
@@ -150,8 +168,24 @@ fn pump(cmd: Receiver<Command>, out: Sender<Notice>) {
                         retry = Instant::now();
                         changed = true;
                     }
+                    Command::Watch(stop, ack) => {
+                        let ok = watch_keyboard(h, true);
+                        if ok {
+                            physical = PhysicalModifiers::snapshot();
+                            watching = Some(stop)
+                        }
+                        let _ = ack.send(ok);
+                    }
+                    Command::Unwatch => {
+                        if watching.take().is_some() {
+                            watch_keyboard(h, false);
+                        }
+                    }
                     Command::Record => {
                         if devices(h, true) {
+                            buttons.fill(false);
+                            keys.clear();
+                            previous = cursor();
                             active = Some((Instant::now(), capture()))
                         } else {
                             let _ = out.send(Notice::Status("Raw input unavailable".into()));
@@ -196,12 +230,10 @@ fn pump(cmd: Receiver<Command>, out: Sender<Notice>) {
                 if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
                     break;
                 }
-                if msg.message == WM_HOTKEY {
+                if msg.message == WM_HOTKEY && !(watching.is_some() && msg.wParam == 2) {
                     let _ = out.send(Notice::Hot(msg.wParam));
                 }
-                if msg.message == WM_INPUT
-                    && let Some((start, d)) = &mut active
-                {
+                if msg.message == WM_INPUT && (active.is_some() || watching.is_some()) {
                     let mut raw = RAWINPUT::default();
                     let mut n = size_of::<RAWINPUT>() as u32;
                     if GetRawInputData(
@@ -212,19 +244,54 @@ fn pump(cmd: Receiver<Command>, out: Sender<Notice>) {
                         size_of::<RAWINPUTHEADER>() as u32,
                     ) != u32::MAX
                     {
+                        // During playback only physical keyboard make events can request Stop.
+                        if let Some(stop) = &watching {
+                            if raw.header.dwType == RIM_TYPEKEYBOARD
+                                && !raw.header.hDevice.is_null()
+                            {
+                                let key = raw.data.keyboard;
+                                let hot = cfg.hotkeys["stop"];
+                                let down = key.Flags & 1 == 0;
+                                physical.update(key.VKey, key.MakeCode, key.Flags & 2 != 0, down);
+                                let mut pid = 0;
+                                if key.VKey == VK_ESCAPE && down {
+                                    GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+                                }
+                                if down
+                                    && (physical.matches(key.VKey, hot)
+                                        || pid == std::process::id())
+                                {
+                                    stop.store(true, Release);
+                                }
+                            }
+                            DispatchMessageW(&msg);
+                            continue;
+                        }
+                        let Some((start, d)) = &mut active else {
+                            DispatchMessageW(&msg);
+                            continue;
+                        };
                         let t = start.elapsed().as_millis() as u64;
                         let p = cursor();
                         if raw.header.dwType == RIM_TYPEKEYBOARD {
                             let k = raw.data.keyboard;
                             let vk = k.VKey;
-                            if vk > 0
-                                && vk < 255
-                                && !cfg.hotkeys.values().any(|v| {
-                                    v.key == vk as u32
-                                        && (v.native_modifiers == 0
-                                            || modifiers() == v.native_modifiers)
+                            if vk == 0 || vk >= 255 {
+                                DispatchMessageW(&msg);
+                                continue;
+                            }
+                            let down = k.Flags & 1 == 0;
+                            let id = (vk, k.MakeCode, k.Flags & 2 != 0);
+                            let record = if down {
+                                *keys.entry(id).or_insert_with(|| {
+                                    !cfg.hotkeys.values().any(|v| {
+                                        v.key == vk as u32 && modifiers() == v.native_modifiers
+                                    })
                                 })
-                            {
+                            } else {
+                                keys.remove(&id).unwrap_or(false)
+                            };
+                            if record {
                                 d.events.push(Event {
                                     t,
                                     kind: if k.Flags & 1 == 0 {
@@ -235,12 +302,18 @@ fn pump(cmd: Receiver<Command>, out: Sender<Notice>) {
                                     .into(),
                                     vk,
                                     scan_code: k.MakeCode,
+                                    extended: Some(k.Flags & 2 != 0),
                                     key: Some(key_name(vk as u32)),
                                     ..Default::default()
                                 })
                             }
                         } else if raw.header.dwType == RIM_TYPEMOUSE {
-                            let m = raw.data.mouse;
+                            let mut m = raw.data.mouse;
+                            if m.usFlags & 1 != 0 {
+                                m.lLastX = p.x - previous.x;
+                                m.lLastY = p.y - previous.y;
+                            }
+                            previous = Pos { x: p.x, y: p.y };
                             let b = m.Anonymous.Anonymous;
                             let mut pid = 0;
                             GetWindowThreadProcessId(
@@ -272,9 +345,19 @@ fn pump(cmd: Receiver<Command>, out: Sender<Notice>) {
                                     });
                                 }
                             }
-                            if pid != std::process::id() {
+                            {
                                 for i in 0..10 {
                                     if b.usButtonFlags & (1 << i) != 0 {
+                                        let held = &mut buttons[(i / 2) as usize];
+                                        if i % 2 == 0 {
+                                            *held = pid != std::process::id();
+                                        }
+                                        if !*held {
+                                            continue;
+                                        }
+                                        if i % 2 == 1 {
+                                            *held = false
+                                        }
                                         d.events.push(Event {
                                             kind: if i % 2 == 0 {
                                                 "mouse_down"
@@ -287,7 +370,7 @@ fn pump(cmd: Receiver<Command>, out: Sender<Notice>) {
                                         });
                                     }
                                 }
-                                if b.usButtonFlags & 1024 != 0 {
+                                if pid != std::process::id() && b.usButtonFlags & 1024 != 0 {
                                     d.events.push(Event {
                                         kind: "mouse_wheel".into(),
                                         wheel: b.usButtonData as i16 as i32,
@@ -302,6 +385,60 @@ fn pump(cmd: Receiver<Command>, out: Sender<Notice>) {
             }
             thread::sleep(Duration::from_millis(if active.is_some() { 1 } else { 8 }));
         }
+    }
+}
+fn watch_keyboard(h: HWND, enable: bool) -> bool {
+    let keyboard = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 6,
+        dwFlags: if enable {
+            RIDEV_INPUTSINK
+        } else {
+            RIDEV_REMOVE
+        },
+        hwndTarget: if enable { h } else { null_mut() },
+    };
+    unsafe { RegisterRawInputDevices(&keyboard, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+}
+// Seed once before injection, then follow make/break order even if the pump is delayed.
+#[derive(Default)]
+struct PhysicalModifiers([bool; 6]);
+impl PhysicalModifiers {
+    fn snapshot() -> Self {
+        Self(
+            [
+                VK_LMENU,
+                VK_RMENU,
+                VK_LCONTROL,
+                VK_RCONTROL,
+                VK_LSHIFT,
+                VK_RSHIFT,
+            ]
+            .map(|k| unsafe { GetAsyncKeyState(k as i32) < 0 }),
+        )
+    }
+    fn update(&mut self, vk: u16, scan: u16, e0: bool, down: bool) {
+        let index = match vk {
+            VK_MENU => e0 as usize,
+            VK_CONTROL => 2 + e0 as usize,
+            VK_SHIFT => 4 + usize::from(scan == 0x36),
+            VK_LMENU => 0,
+            VK_RMENU => 1,
+            VK_LCONTROL => 2,
+            VK_RCONTROL => 3,
+            VK_LSHIFT => 4,
+            VK_RSHIFT => 5,
+            _ => return,
+        };
+        self.0[index] = down;
+    }
+    fn matches(&self, vk: u16, hot: Hot) -> bool {
+        hot.key == vk as u32
+            && self
+                .0
+                .chunks_exact(2)
+                .enumerate()
+                .all(|(i, pair)| hot.native_modifiers & (1 << i) == 0 || pair[0] || pair[1])
     }
 }
 fn modifiers() -> u32 {
@@ -321,7 +458,24 @@ pub struct Options {
     pub speed: f64,
     pub scale: f64,
 }
-fn input(e: &Event, opt: Options) -> INPUT {
+impl Options {
+    pub const CLICKER: Self = Self {
+        relative: true,
+        restore: false,
+        looping: true,
+        speed: 1.,
+        scale: 1.,
+    };
+}
+fn scaled(delta: i32, factor: f64, carry: &mut f64) -> i32 {
+    if delta == 0 {
+        return 0;
+    }
+    let exact = f64::from(delta) * factor + *carry;
+    *carry = exact - exact.round();
+    exact.round() as i32
+}
+fn input(e: &Event, opt: Options, carry: &mut [f64; 2]) -> INPUT {
     let mut i = INPUT::default();
     if e.kind.starts_with("key") {
         i.r#type = INPUT_KEYBOARD;
@@ -330,11 +484,19 @@ fn input(e: &Event, opt: Options) -> INPUT {
         } else {
             0
         };
-        if matches!(e.vk, 33..=40 | 45 | 46 | 91 | 92 | 111 | 163 | 165) {
+        if e.extended.unwrap_or(matches!(
+            e.vk,
+            33..=40 | 45 | 46 | 91 | 92 | 111 | 163 | 165
+        )) {
             f |= KEYEVENTF_EXTENDEDKEY;
         }
+        // New captures distinguish E0 keys from their keypad counterparts.
+        let physical = e.extended.is_some() && (1..=127).contains(&e.scan_code) && e.vk != 19;
+        if physical {
+            f |= KEYEVENTF_SCANCODE;
+        }
         i.Anonymous.ki = KEYBDINPUT {
-            wVk: e.vk,
+            wVk: if physical { 0 } else { e.vk },
             wScan: e.scan_code,
             dwFlags: f,
             ..Default::default()
@@ -344,8 +506,8 @@ fn input(e: &Event, opt: Options) -> INPUT {
         match e.kind.as_str() {
             "mouse_move" => {
                 m.dwFlags = MOUSEEVENTF_MOVE;
-                m.dx = (e.dx as f64 * opt.scale).round() as i32;
-                m.dy = (e.dy as f64 * opt.scale).round() as i32;
+                m.dx = scaled(e.dx, opt.scale, &mut carry[0]);
+                m.dy = scaled(e.dy, opt.scale, &mut carry[1]);
             }
             "mouse_wheel" => {
                 m.dwFlags = MOUSEEVENTF_WHEEL;
@@ -445,6 +607,7 @@ fn play_with(
                 return Err("Could not restore cursor".into());
             }
         }
+        let mut carry = [0.; 2];
         let start = Instant::now();
         let wait = |ms: u64| {
             let target = Duration::from_secs_f64(ms as f64 / 1000. / opt.speed);
@@ -461,19 +624,24 @@ fn play_with(
             if stop.load(Acquire) {
                 break;
             }
-            if !opt.relative && e.kind == "mouse_move" {
+            if !opt.relative && e.kind.starts_with("mouse_") {
                 if !position(e.x, e.y) {
                     failed = true;
                     break;
                 }
-                continue;
+                if e.kind == "mouse_move" {
+                    continue;
+                }
             }
-            if !emit(input(e, opt)) {
+            if !emit(input(e, opt, &mut carry)) {
                 failed = true;
                 break;
             }
             if e.kind.ends_with("_up") || e.kind.ends_with("_down") {
-                held.retain(|a| a.vk != e.vk || a.button != e.button);
+                held.retain(|a| {
+                    (a.vk, a.scan_code, a.extended, a.button)
+                        != (e.vk, e.scan_code, e.extended, e.button)
+                });
                 if e.kind.ends_with("_down") {
                     held.push(e.clone())
                 }
@@ -484,7 +652,7 @@ fn play_with(
         }
         for mut e in held.drain(..).rev() {
             e.kind = e.kind.replace("_down", "_up");
-            failed |= !emit(input(&e, opt));
+            failed |= !emit(input(&e, opt, &mut carry));
         }
         if !opt.looping || failed {
             break;
@@ -545,6 +713,111 @@ mod tests {
         assert_eq!(flags, [0, KEYEVENTF_KEYUP]);
     }
     #[test]
+    fn overlapping_shift_cleanup() {
+        let d = Doc {
+            events: [("key_down", 42), ("key_down", 54), ("key_up", 42)]
+                .map(|(k, sc)| Event {
+                    kind: k.into(),
+                    vk: 16,
+                    scan_code: sc,
+                    extended: Some(false),
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        let mut sent = vec![];
+        play_with(
+            &d,
+            options(),
+            &AtomicBool::new(false),
+            |i| {
+                let k = unsafe { i.Anonymous.ki };
+                sent.push((k.wScan, k.dwFlags & KEYEVENTF_KEYUP != 0));
+                true
+            },
+            |_, _| false,
+        )
+        .unwrap();
+        assert_eq!(sent, [(42, false), (54, false), (42, true), (54, true)]);
+    }
+    #[test]
+    fn queued_stop_preserves_modifier_order() {
+        let mut state = PhysicalModifiers::default();
+        let stop = Hot {
+            key: 121,
+            native_modifiers: 2,
+        };
+        state.update(VK_CONTROL, 29, false, true);
+        let matched = state.matches(121, stop);
+        state.update(VK_CONTROL, 29, false, false);
+        assert!(matched);
+        assert!(!state.matches(121, stop));
+        state.update(VK_CONTROL, 29, true, true);
+        state.update(VK_CONTROL, 29, false, true);
+        state.update(VK_CONTROL, 29, false, false);
+        assert!(state.matches(121, stop));
+    }
+    #[test]
+    fn fractional_motion() {
+        let mut carry = 0.;
+        assert_eq!(
+            [1, 0, 0, 0, 1].map(|v| scaled(v, 0.5, &mut carry)),
+            [1, 0, 0, 0, 0]
+        );
+        let mut r = 0.;
+        assert_eq!((0..10).map(|_| scaled(1, 0.4, &mut r)).sum::<i32>(), 4);
+        assert_eq!((0..10).map(|_| scaled(-1, 0.4, &mut r)).sum::<i32>(), -4);
+    }
+    #[test]
+    fn keypad_enter() {
+        for ext in [true, false] {
+            let e = Event {
+                kind: "key_down".into(),
+                vk: 13,
+                scan_code: 28,
+                extended: Some(ext),
+                ..Default::default()
+            };
+            let k = unsafe { input(&e, options(), &mut [0.; 2]).Anonymous.ki };
+            assert_eq!(k.dwFlags & KEYEVENTF_EXTENDEDKEY != 0, ext);
+            assert_ne!(k.dwFlags & KEYEVENTF_SCANCODE, 0);
+        }
+    }
+    #[test]
+    fn absolute_click_and_wheel() {
+        let mut positions = vec![];
+        let d = Doc {
+            events: ["mouse_down", "mouse_up", "mouse_wheel"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| Event {
+                    kind: k.into(),
+                    x: i as i32,
+                    y: -1,
+                    button: 1,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        play_with(
+            &d,
+            Options {
+                relative: false,
+                ..options()
+            },
+            &AtomicBool::new(false),
+            |_| true,
+            |x, y| {
+                positions.push((x, y));
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(positions, [(0, -1), (1, -1), (2, -1)]);
+    }
+    #[test]
     fn mouse_modes() {
         let d = Doc {
             start_mouse: Some(Pos { x: 10, y: 20 }),
@@ -574,7 +847,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(positions, [(10, 20), (7, 24)]);
-        let m = unsafe { input(&d.events[0], options()).Anonymous.mi };
+        let m = unsafe { input(&d.events[0], options(), &mut [0.; 2]).Anonymous.mi };
         assert_eq!((m.dx, m.dy), (-6, 8));
     }
     #[test]
@@ -593,19 +866,16 @@ mod tests {
         let stop = AtomicBool::new(false);
         play_with(
             &d,
-            Options {
-                looping: true,
-                ..options()
-            },
+            Options::CLICKER,
             &stop,
             |i| {
                 flags.push(unsafe { i.Anonymous.mi.dwFlags });
-                if flags.len() == 4 {
+                if flags.len() == 3 {
                     stop.store(true, Release)
                 }
                 true
             },
-            |_, _| false,
+            |_, _| panic!("Autoclicker must not reposition the cursor"),
         )
         .unwrap();
         assert_eq!(

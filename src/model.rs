@@ -15,6 +15,8 @@ pub struct Event {
     pub wheel: i32,
     pub vk: u16,
     pub scan_code: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extended: Option<bool>,
     pub key: Option<String>,
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -103,6 +105,7 @@ pub struct Settings {
     pub hotkeys: BTreeMap<String, Hot>,
     pub click_interval_ms: u64,
     pub click_button: i32,
+    pub experimental_design: bool,
     pub compact_mode: bool,
     pub show_events_table: bool,
 }
@@ -123,12 +126,17 @@ impl Default for Settings {
                 .collect(),
             click_interval_ms: 10,
             click_button: 1,
+            experimental_design: false,
             compact_mode: false,
             show_events_table: true,
         }
     }
 }
 impl Settings {
+    pub fn window_height(&self) -> f32 {
+        if self.experimental_design { 680. } else { 580. }
+    }
+
     fn dir() -> PathBuf {
         PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Relay")
     }
@@ -146,26 +154,47 @@ impl Settings {
     }
     pub fn save(&self) -> std::io::Result<()> {
         fs::create_dir_all(Self::dir())?;
-        fs::write(
+        atomic_write(
             Self::dir().join("rust-settings.json"),
             serde_json::to_vec_pretty(self)?,
         )
     }
 }
+pub fn atomic_write(path: impl AsRef<std::path::Path>, bytes: Vec<u8>) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = path.as_ref();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn atomic_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("macro.json");
+        atomic_write(&path, b"original".to_vec()).unwrap();
+        atomic_write(&path, b"new".to_vec()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
     #[test]
     fn legacy() {
         let d:Doc=serde_json::from_str(r#"{"format":"clear-macro v1","events":[{"type":"key_down","vk":65,"scanCode":30},{"t":31,"type":"key_up","vk":65}]}"#).unwrap();
         assert!(d.valid());
         assert_eq!(d.duration(), 31);
         assert_eq!(d.events[0].scan_code, 30);
-        assert!(
-            serde_json::from_str::<Doc>(&serde_json::to_string(&d).unwrap())
-                .unwrap()
-                .valid()
-        )
+        let restored: Doc = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+        assert_eq!(restored.events[0].scan_code, 30);
+        assert_eq!(restored.events[0].extended, None);
+        assert!(restored.valid());
     }
     #[test]
     fn reject_invalid() {
@@ -184,4 +213,14 @@ mod tests {
         });
         assert!(!d.valid())
     }
+}
+
+#[test]
+fn design_preference_is_opt_in_and_round_trips() {
+    let mut settings: Settings = serde_json::from_str(r#"{"CompactMode":true}"#).unwrap();
+    assert!(!settings.experimental_design);
+    settings.experimental_design = true;
+    let restored: Settings =
+        serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+    assert!(restored.experimental_design && restored.compact_mode);
 }
